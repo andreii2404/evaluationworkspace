@@ -30,6 +30,7 @@ class AuthScreen extends StatefulWidget {
     this.sessionEnded = false,
     this.initiallyRegister = false,
     this.onRecovery,
+    this.checkGoogleAvailability,
   });
 
   final SupabaseClient client;
@@ -38,6 +39,7 @@ class AuthScreen extends StatefulWidget {
   final bool sessionEnded;
   final bool initiallyRegister;
   final ValueChanged<bool>? onRecovery;
+  final Future<bool> Function()? checkGoogleAvailability;
 
   @override
   State<AuthScreen> createState() => _AuthScreenState();
@@ -53,7 +55,7 @@ class _AuthScreenState extends State<AuthScreen> {
   final _emailFocus = FocusNode();
   final _passwordFocus = FocusNode();
   final _confirmationFocus = FocusNode();
-  late final _googleAvailable = _readGoogleAvailability();
+  late Future<bool> _googleAvailable = _checkGoogleAvailability();
   late bool _register = widget.initiallyRegister;
   var _step = _SignUpStep.details;
   bool _passwordVisible = false;
@@ -117,26 +119,30 @@ class _AuthScreenState extends State<AuthScreen> {
     ).toString();
   }
 
+  Future<bool> _checkGoogleAvailability() =>
+      widget.checkGoogleAvailability?.call() ?? _readGoogleAvailability();
+
   Future<bool> _readGoogleAvailability() async {
     const url = String.fromEnvironment('SUPABASE_URL');
     const key = String.fromEnvironment('SUPABASE_PUBLISHABLE_KEY');
-    if (url.isEmpty || key.isEmpty) return false;
-    try {
-      final response = await http
-          .get(
-            Uri.parse(
-              '${url.replaceFirst(RegExp(r'/$'), '')}/auth/v1/settings',
-            ),
-            headers: {'apikey': key},
-          )
-          .timeout(const Duration(seconds: 8));
-      if (response.statusCode != 200) return false;
-      final providers =
-          (jsonDecode(response.body) as Map<String, dynamic>)['external'];
-      return providers is Map<String, dynamic> && providers['google'] == true;
-    } catch (_) {
-      return false;
+    if (url.isEmpty || key.isEmpty) {
+      throw const FormatException('Sign-in options could not be checked.');
     }
+    final response = await http
+        .get(
+          Uri.parse('${url.replaceFirst(RegExp(r'/$'), '')}/auth/v1/settings'),
+          headers: {'apikey': key},
+        )
+        .timeout(const Duration(seconds: 8));
+    if (response.statusCode != 200) {
+      throw const FormatException('Sign-in options could not be checked.');
+    }
+    final providers =
+        (jsonDecode(response.body) as Map<String, dynamic>)['external'];
+    if (providers is! Map<String, dynamic> || providers['google'] is! bool) {
+      throw const FormatException('Sign-in options could not be checked.');
+    }
+    return providers['google'] == true;
   }
 
   void _showError(String message) {
@@ -404,7 +410,9 @@ class _AuthScreenState extends State<AuthScreen> {
           : 'Enter the verification code for ${_email.text.trim()}, or request a new one below.';
     }
     if (_recovering) return 'Enter the email address you use for In Cantiere.';
-    if (!_register) return 'Log in to your $cantiereName workspace.';
+    if (!_register) {
+      return 'Continue with Google to sign in or create an account. Use email and password if you already registered.';
+    }
     return switch (_step) {
       _SignUpStep.details => 'Enter your name and email to get started.',
       _SignUpStep.password => 'Use at least 8 characters.',
@@ -500,56 +508,77 @@ class _AuthScreenState extends State<AuthScreen> {
 
   Widget _google({bool showDivider = true}) => FutureBuilder<bool>(
     future: _googleAvailable,
-    builder: (context, snapshot) => snapshot.data == true
-        ? Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              OutlinedButton.icon(
-                onPressed: _busy ? null : _signInWithGoogle,
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: _bright,
-                  backgroundColor: const Color(0x302F639D),
-                  side: const BorderSide(color: _border),
-                  shape: const StadiumBorder(),
-                ),
-                icon: Image.asset(
-                  'assets/auth/google-g.png',
-                  width: 18,
-                  height: 18,
-                  excludeFromSemantics: true,
-                ),
-                label: Text(
-                  _googleWorking ? 'Opening Google…' : 'Continue with Google',
-                ),
-              ),
-              if (showDivider) ...[
-                const SizedBox(height: 14),
-                const Row(
-                  children: [
-                    Expanded(child: Divider(color: _border)),
-                    Padding(
-                      padding: EdgeInsets.symmetric(horizontal: 10),
-                      child: Text(
-                        'or use email',
-                        style: TextStyle(color: _paleBlue, fontSize: 10),
-                      ),
-                    ),
-                    Expanded(child: Divider(color: _border)),
-                  ],
-                ),
-                const SizedBox(height: 14),
-              ],
-            ],
-          )
-        : snapshot.connectionState == ConnectionState.waiting
-        ? const Padding(
-            padding: EdgeInsets.only(bottom: 14),
-            child: LoadingSkeleton(
+    builder: (context, snapshot) {
+      final checking = snapshot.connectionState == ConnectionState.waiting;
+      final unavailable =
+          snapshot.connectionState == ConnectionState.done &&
+          !snapshot.hasError &&
+          snapshot.data == false;
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (checking)
+            const LoadingSkeleton(
               label: 'Loading sign-in options',
               child: SkeletonBlock(height: 44, radius: 22),
+            )
+          else
+            OutlinedButton.icon(
+              onPressed: _busy || unavailable ? null : _signInWithGoogle,
+              style: OutlinedButton.styleFrom(
+                foregroundColor: _bright,
+                backgroundColor: const Color(0x302F639D),
+                side: const BorderSide(color: _border),
+                shape: const StadiumBorder(),
+              ),
+              icon: Image.asset(
+                'assets/auth/google-g.png',
+                width: 18,
+                height: 18,
+                excludeFromSemantics: true,
+              ),
+              label: Text(
+                _googleWorking ? 'Opening Google…' : 'Continue with Google',
+              ),
             ),
-          )
-        : const SizedBox.shrink(),
+          if (snapshot.hasError) ...[
+            const SizedBox(height: 8),
+            const AppNotice(
+              'Couldn’t check sign-in options. Check your connection and try again.',
+              tone: NoticeTone.info,
+            ),
+            TextButton(
+              onPressed: _busy
+                  ? null
+                  : () => setState(() {
+                      _googleAvailable = _checkGoogleAvailability();
+                    }),
+              child: const Text('Retry sign-in options'),
+            ),
+          ] else if (unavailable) ...[
+            const SizedBox(height: 8),
+            const AppNotice('Google sign-in is currently unavailable.'),
+          ],
+          if (showDivider) ...[
+            const SizedBox(height: 14),
+            const Row(
+              children: [
+                Expanded(child: Divider(color: _border)),
+                Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 10),
+                  child: Text(
+                    'or use email',
+                    style: TextStyle(color: _paleBlue, fontSize: 10),
+                  ),
+                ),
+                Expanded(child: Divider(color: _border)),
+              ],
+            ),
+            const SizedBox(height: 14),
+          ],
+        ],
+      );
+    },
   );
 
   Widget _button(String label, VoidCallback? action, {IconData? icon}) =>
